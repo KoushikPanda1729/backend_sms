@@ -43,6 +43,15 @@ const oneBody = z.object({
   fileBase64: z.string().max(14_000_000, "The file is too big").optional(),
 });
 
+// The same text with the student's details filled in, so the page can show exactly what the guardian will read.
+whatsappRouter.post("/preview-student", requireRole("ADMIN"), async (req, res) => {
+  const r = z.object({ studentId: z.string().min(1), message: z.string().max(3000) }).safeParse(req.body);
+  if (!r.success) return res.status(400).json({ error: "Bad request" });
+  const [p] = await studentRecipients(r.data.studentId);
+  if (!p) return res.status(404).json({ error: "Student not found" });
+  res.json({ text: fill(r.data.message, { ...(await commonVars()), ...p.vars }), phone: p.phone, guardian: p.vars.guardian });
+});
+
 whatsappRouter.post("/send-student", requireRole("ADMIN"), async (req, res) => {
   const r = oneBody.safeParse(req.body);
   if (!r.success) return res.status(400).json({ error: r.error.issues[0].message });
