@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+
+# local env backups must never be committed
+.env.*
+!.env.example
+
+# photos / files saved locally when there are no AWS keys
+local-uploads/
+
+# WhatsApp Web login (secret: anyone with it can use the linked number)
+whatsapp-auth/
+
+# WhatsApp send log (phone numbers)
+whatsapp-log.json

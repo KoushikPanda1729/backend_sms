@@ -1,0 +1,852 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── Enums ───────────────────────────
+
+enum UserRole {
+  ADMIN
+  ACCOUNTANT
+  TEACHER
+  RECEPTIONIST
+  PARENT
+}
+
+enum StaffStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum Gender {
+  MALE
+  FEMALE
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  HALF_DAY
+  HOLIDAY
+  LATE
+}
+
+enum CheckInMethod {
+  RFID
+  MANUAL
+  FACE_SCAN
+}
+
+enum ExamStatus {
+  UPCOMING
+  ONGOING
+  COMPLETED
+}
+
+enum ResultStatus {
+  PASS
+  FAIL
+}
+
+enum FeeFrequency {
+  MONTHLY
+  QUARTERLY
+  ANNUALLY
+  ONE_TIME
+}
+
+enum FeeStatus {
+  PAID
+  DUE
+  OVERDUE
+  PARTIAL
+}
+
+enum NoticePriority {
+  HIGH
+  NORMAL
+  LOW
+}
+
+enum HomeworkStatus {
+  DRAFT
+  PUBLISHED
+}
+
+enum LeaveType {
+  SICK_LEAVE
+  PERSONAL_LEAVE
+  TRANSFER_CERTIFICATE
+  BONAFIDE_CERTIFICATE
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum CalendarDayType {
+  HOLIDAY
+  HALF_DAY
+  EXAM
+  EVENT
+  MEETING
+}
+
+enum Weekday {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+}
+
+enum LedgerMode {
+  CASH
+  BANK // bank transfer (NEFT / RTGS / IMPS)
+  UPI
+  CARD
+  CHEQUE
+}
+
+enum IncomeExpenseType {
+  INCOME
+  EXPENDITURE
+}
+
+enum InvoiceStatus {
+  PAID
+  DUE
+}
+
+enum SubjectType {
+  THEORY
+  PRACTICAL
+}
+
+enum FormatKind {
+  MARKSHEET
+  ADMIT_CARD
+}
+
+// ─────────────────────────── Core academic structure ───────────────────────────
+
+model Class {
+  id       String    @id @default(cuid())
+  name     String    @unique // "Class I" .. "Class XII"
+  order    Int       @unique
+  sections Section[]
+
+  students           Student[]
+  teacherAllocations TeacherAllocation[]
+  examTimetableRows  ExamTimetableRow[]
+  feeHeads           FeeHeadClass[]
+  subjects           SubjectClass[]
+  timetableSlots     TimetableSlot[]
+  homeworks          Homework[]
+}
+
+model Section {
+  id             String  @id @default(cuid())
+  classId        String
+  class          Class   @relation(fields: [classId], references: [id], onDelete: Cascade)
+  name           String // "A" | "B"
+  classTeacherId String?
+  classTeacher   Staff?  @relation(fields: [classTeacherId], references: [id])
+  capacity       Int     @default(0)
+
+  students       Student[]
+  homeworks      Homework[]
+  timetableSlots TimetableSlot[]
+
+  @@unique([classId, name])
+}
+
+// ─────────────────────────── People ───────────────────────────
+
+model Staff {
+  id             String          @id @default(cuid())
+  employeeNo     String          @default("") // "EMP/TCR/26/00001" for teachers, "EMP/STF/26/00001" for other staff — given by the server
+  name           String
+  role           String // designation, e.g. "Principal", "Senior Teacher", "Accountant"
+  department     String
+  phone          String
+  email          String
+  isTeaching     Boolean         @default(false)
+  gender         Gender? // MALE / FEMALE; null until filled in
+  status         StaffStatus     @default(ACTIVE)
+  createdAt      DateTime        @default(now())
+  photoKey       String? // S3 key, same bucket as student photos
+  monthlySalary  Int             @default(0) // rupees
+  joinedOn       DateTime?       @db.Date // salary accrues from this month; falls back to createdAt
+  salaryPayments SalaryPayment[]
+  salaryLines    SalaryLine[]
+
+  user               User?
+  classesAsTeacher   Section[]
+  teacherAllocations TeacherAllocation[]
+  homeworksAssigned  Homework[]
+  timetableSlots     TimetableSlot[]
+}
+
+model User {
+  id           String      @id @default(cuid())
+  username     String      @unique
+  passwordHash String
+  role         UserRole
+  staffId      String?     @unique
+  staff        Staff?      @relation(fields: [staffId], references: [id])
+  studentId    String?     @unique // set for PARENT role: the child this guardian follows
+  student      Student?    @relation(fields: [studentId], references: [id])
+  lastLogin    DateTime?
+  displayName  String?
+  avatarKey    String?
+  status       StaffStatus @default(ACTIVE)
+  pageAccess   String[]    @default([]) // sidebar sections this login may open; empty = every page
+  createdAt    DateTime    @default(now())
+}
+
+enum StudentType {
+  HOSTELER
+  HALF_HOSTELER
+  DAY_SCHOLAR
+  COACHING_ONLY // coaching only, no school class; lives in the system "Coaching" class
+}
+
+model Student {
+  id               String      @id @default(cuid())
+  name             String
+  admissionNo      String      @unique
+  session          String      @default("2026") // academic year admitted into, e.g. "2026"
+  classId          String
+  class            Class       @relation(fields: [classId], references: [id])
+  sectionId        String
+  section          Section     @relation(fields: [sectionId], references: [id])
+  studentType      StudentType @default(DAY_SCHOLAR)
+  inCoaching       Boolean     @default(false) // always true for HOSTELER and COACHING_ONLY
+  rfidNo           String?     @unique // RFID card number (decimal) the student taps at the attendance machine
+  rollNo           Int? // set by the admin per class-section; see PUT /students/roll-numbers
+  gender           Gender? // unset for a quick admission; filled in when the profile is completed
+  dob              DateTime?
+  guardianName     String      @default("")
+  guardianRelation String?
+  guardianPhone    String
+  guardianEmail    String?
+  motherName       String?
+  fatherName       String? // father's name (the guardian may be someone else)
+  bloodGroup       String? // A+, A-, B+, B-, AB+, AB-, O+ or O-
+  religion         String?
+  caste            String?
+  penNo            String? // Permanent Education Number: 11 digits, optional
+  udiseNo          String? // UDISE number: letters and digits, optional
+  stream           String? // Class XI and XII only: Science, Arts, Commerce or Others
+  aadharNumber     String?
+  alternatePhone   String?
+
+  // Permanent address
+  permanentVillage        String  @default("")
+  permanentPostOffice     String  @default("")
+  permanentPinCode        String  @default("")
+  permanentPanchayet      String?
+  permanentBlockMunicipal String?
+  permanentPoliceStation  String  @default("")
+  permanentDistrict       String?
+  permanentState          String?
+  permanentContactNo      String?
+
+  // Current address
+  currentVillage        String  @default("")
+  currentPostOffice     String  @default("")
+  currentPinCode        String  @default("")
+  currentPanchayet      String?
+  currentBlockMunicipal String?
+  currentPoliceStation  String  @default("")
+  currentDistrict       String?
+  currentState          String?
+  currentContactNo      String?
+
+  previousSchool String?
+  transferredOn  String? // set when this student is marked Inactive via "Transfer Out"
+  transferReason String?
+  quickAdmission Boolean     @default(false) // true until the full profile is filled in and saved from the edit form
+  status         StaffStatus @default(ACTIVE)
+  createdAt      DateTime    @default(now())
+
+  // Applied automatically to every new bill for this student (sibling / staff-child etc.).
+  standingDiscountPercent Int     @default(0)
+  standingDiscountReason  String?
+
+  documents         StudentDocument[]
+  attendanceRecords AttendanceRecord[]
+  marks             Mark[]
+  results           Result[]
+  feeRecords        FeeRecord[]
+  additionalFees    AdditionalFee[]
+  monthlyDiscounts  MonthlyDiscount[]
+  leaveApplications LeaveApplication[]
+  invoices          Invoice[]
+  guardianUser      User?
+
+  @@unique([classId, sectionId, rollNo])
+}
+
+model StudentDocument {
+  id        String  @id @default(cuid())
+  studentId String
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  label     String
+  fileUrl   String
+  sizeKb    Int
+}
+
+// ─────────────────────────── Attendance ───────────────────────────
+
+model AttendanceRecord {
+  id           String           @id @default(cuid())
+  studentId    String
+  student      Student          @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  date         DateTime         @db.Date
+  status       AttendanceStatus
+  note         String?
+  checkInTime  String?
+  checkOutTime String? // set by an RFID tap at least CHECKOUT_AFTER_MIN minutes after the check-in
+  method       CheckInMethod?
+
+  @@unique([studentId, date])
+}
+
+// ─────────────────────────── Exams / Marks / Results ───────────────────────────
+
+model ExamGrade {
+  id         String @id @default(cuid())
+  grade      String
+  minPercent Int
+  maxPercent Int
+  gradePoint Float
+  remark     String
+}
+
+model ExamSetup {
+  id              String     @id @default(cuid())
+  examName        String
+  classRangeLabel String
+  startDate       DateTime   @db.Date
+  endDate         DateTime   @db.Date
+  status          ExamStatus @default(UPCOMING)
+
+  teacherAllocations TeacherAllocation[]
+  examTimetableRows  ExamTimetableRow[]
+  marks              Mark[]
+  results            Result[]
+}
+
+model TeacherAllocation {
+  id        String    @id @default(cuid())
+  examId    String
+  exam      ExamSetup @relation(fields: [examId], references: [id], onDelete: Cascade)
+  subjectId String
+  subject   Subject   @relation(fields: [subjectId], references: [id])
+  classId   String
+  class     Class     @relation(fields: [classId], references: [id])
+  teacherId String
+  teacher   Staff     @relation(fields: [teacherId], references: [id])
+}
+
+model ExamTimetableRow {
+  id        String    @id @default(cuid())
+  examId    String
+  exam      ExamSetup @relation(fields: [examId], references: [id], onDelete: Cascade)
+  classId   String
+  class     Class     @relation(fields: [classId], references: [id])
+  subjectId String
+  subject   Subject   @relation(fields: [subjectId], references: [id])
+  date      DateTime  @db.Date
+  time      String
+  /// Class XI / XII: "" = a common paper for the whole class, else the stream it is for (Science, Arts).
+  stream    String    @default("")
+  /// How the paper is taken: Written, Oral or Practical (the admit card's TYPE column).
+  type      String    @default("Written")
+  published Boolean   @default(false)
+}
+
+model Mark {
+  id        String    @id @default(cuid())
+  studentId String
+  student   Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  examId    String
+  exam      ExamSetup @relation(fields: [examId], references: [id], onDelete: Cascade)
+  subjectId String
+  subject   Subject   @relation(fields: [subjectId], references: [id])
+  obtained  Int
+  fullMarks Int       @default(100)
+
+  @@unique([studentId, examId, subjectId])
+}
+
+model Result {
+  id            String       @id @default(cuid())
+  studentId     String
+  student       Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  examId        String
+  exam          ExamSetup    @relation(fields: [examId], references: [id], onDelete: Cascade)
+  totalMarks    Int
+  obtainedMarks Int
+  percentage    Float
+  grade         String
+  result        ResultStatus
+  publishedAt   DateTime     @default(now())
+
+  @@unique([studentId, examId])
+}
+
+// ─────────────────────────── Fees ───────────────────────────
+
+model FeeHead {
+  id        String       @id @default(cuid())
+  name      String
+  frequency FeeFrequency
+  amount    Int
+
+  classes        FeeHeadClass[]
+  feeRecordItems FeeRecordItem[]
+}
+
+model FeeHeadClass {
+  feeHeadId String
+  feeHead   FeeHead @relation(fields: [feeHeadId], references: [id], onDelete: Cascade)
+  classId   String
+  class     Class   @relation(fields: [classId], references: [id], onDelete: Cascade)
+
+  @@id([feeHeadId, classId])
+}
+
+model FeeRecord {
+  id        String    @id @default(cuid())
+  studentId String
+  student   Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  paid      Int       @default(0)
+  dueDate   DateTime  @db.Date
+  status    FeeStatus @default(DUE)
+
+
+  items          FeeRecordItem[]
+  additionalFees AdditionalFee[]
+  payments       FeePayment[] // each installment; `paid`/`paidOn`/`paymentMode`/`receiptNo` below mirror the latest one
+  paidOn         DateTime?
+  paymentMode    String?
+  receiptNo      String?         @unique
+
+  // Optional discount on this bill. PERCENT: value is 1-100 (% of the items total); FLAT: value is rupees.
+  discountType   String?
+  discountValue  Int?
+  discountReason String?
+  discountBy     String?
+
+}
+
+model FeeRecordItem {
+  id          String    @id @default(cuid())
+  feeRecordId String
+  feeRecord   FeeRecord @relation(fields: [feeRecordId], references: [id], onDelete: Cascade)
+  feeHeadId   String?
+  feeHead     FeeHead?  @relation(fields: [feeHeadId], references: [id])
+  label       String
+  amount      Int
+
+  // Optional discount on just this fee head (PERCENT 1-100 or FLAT rupees).
+  discountType  String?
+  discountValue Int?
+}
+
+model AdditionalFee {
+  id        String   @id @default(cuid())
+  title     String
+  studentId String
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  amount    Int
+  appliedOn DateTime @db.Date
+  reason    String
+
+  // Set once this charge has been put on a bill; the charge goes back to pending if that bill is deleted.
+  feeRecordId String?
+  feeRecord   FeeRecord? @relation(fields: [feeRecordId], references: [id], onDelete: SetNull)
+}
+
+model MonthlyDiscount {
+  id              String  @id @default(cuid())
+  studentId       String
+  student         Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  month           Int
+  year            Int
+  discountPercent Int
+  reason          String
+}
+
+// ─────────────────────────── Notices / Homework / Leave ───────────────────────────
+
+model Notice {
+  id            String         @id @default(cuid())
+  title         String
+  message       String?
+  audienceLabel String
+  date          DateTime       @db.Date
+  priority      NoticePriority @default(NORMAL)
+}
+
+model Homework {
+  id         String         @id @default(cuid())
+  classId    String
+  class      Class          @relation(fields: [classId], references: [id])
+  sectionId  String?
+  section    Section?       @relation(fields: [sectionId], references: [id])
+  subjectId  String
+  subject    Subject        @relation(fields: [subjectId], references: [id])
+  title      String
+  assignedOn DateTime       @db.Date
+  dueOn      DateTime       @db.Date
+  teacherId  String
+  teacher    Staff          @relation(fields: [teacherId], references: [id])
+  status     HomeworkStatus @default(DRAFT)
+
+  questions HomeworkQuestion[]
+}
+
+model HomeworkQuestion {
+  id         String   @id @default(cuid())
+  homeworkId String
+  homework   Homework @relation(fields: [homeworkId], references: [id], onDelete: Cascade)
+  order      Int
+  text       String
+}
+
+model LeaveApplication {
+  id        String      @id @default(cuid())
+  studentId String
+  student   Student     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  type      LeaveType
+  fromDate  DateTime?   @db.Date
+  toDate    DateTime?   @db.Date
+  status    LeaveStatus @default(PENDING)
+}
+
+// ─────────────────────────── Admissions / Calendar / Timetable ───────────────────────────
+
+model AcademicCalendarDay {
+  id    String          @id @default(cuid())
+  date  DateTime        @unique @db.Date
+  type  CalendarDayType
+  title String
+}
+
+model Period {
+  id        String @id @default(cuid())
+  label     String @unique
+  startTime String
+  endTime   String
+  order     Int    @default(0)
+
+  slots TimetableSlot[]
+}
+
+model TimetableSlot {
+  id        String   @id @default(cuid())
+  classId   String
+  class     Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  sectionId String
+  section   Section  @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  stream    String   @default("") // Class XI / XII stream ("Science", "Arts", "Commerce", "Others"); "" = whole section
+  dayOfWeek Weekday
+  periodId  String
+  period    Period   @relation(fields: [periodId], references: [id], onDelete: Cascade)
+  subjectId String?
+  subject   Subject? @relation(fields: [subjectId], references: [id])
+  teacherId String?
+  teacher   Staff?   @relation(fields: [teacherId], references: [id])
+  isTiffin  Boolean  @default(false) // this one period on this day is the tiffin break (no subject)
+
+  @@unique([classId, sectionId, stream, dayOfWeek, periodId])
+}
+
+model Subject {
+  id        String      @id @default(cuid())
+  name      String
+  code      String      @unique
+  type      SubjectType @default(THEORY)
+  fullMarks Int         @default(100) // marks the paper is out of
+  passMarks Int         @default(33) // lowest passing mark
+
+  classes            SubjectClass[]
+  teacherAllocations TeacherAllocation[]
+  examTimetableRows  ExamTimetableRow[]
+  marks              Mark[]
+  homeworks          Homework[]
+  timetableSlots     TimetableSlot[]
+}
+
+model SubjectClass {
+  subjectId String
+  subject   Subject @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  classId   String
+  class     Class   @relation(fields: [classId], references: [id], onDelete: Cascade)
+  /// This class's own full / pass marks for the subject; null = use the subject's own (Subject.fullMarks / passMarks).
+  fullMarks Int?
+  passMarks Int?
+
+  @@id([subjectId, classId])
+}
+
+// ─────────────────────────── Accounting / Billing ───────────────────────────
+
+model Account {
+  id        String   @id @default(cuid())
+  name      String
+  group     String
+  accountNo String
+  ifsc      String   @default("") // bank branch IFSC code; empty for cash / UPI accounts
+  balance   Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  ledgerEntries LedgerEntry[]
+}
+
+model LedgerEntry {
+  id          String     @id @default(cuid())
+  accountId   String?
+  account     Account?   @relation(fields: [accountId], references: [id])
+  date        DateTime   @db.Date
+  particulars String
+  voucherNo   String
+  mode        LedgerMode
+  debit       Int        @default(0)
+  credit      Int        @default(0)
+  balance     Int
+}
+
+model IncomeExpenseEntry {
+  id          String            @id @default(cuid())
+  type        IncomeExpenseType
+  date        DateTime          @db.Date
+  head        String
+  refNo       String            @default("") // receipt / voucher / bill number, optional
+  description String
+  mode        LedgerMode
+  amount      Int
+}
+
+model Invoice {
+  id        String           @id @default(cuid())
+  invoiceNo String           @unique
+  studentId String?
+  student   Student?         @relation(fields: [studentId], references: [id])
+  customer  String
+  item      String
+  quantity  Float?
+  unit      String           @default("")
+  amount    Int
+  date      DateTime         @db.Date
+  status    InvoiceStatus    @default(DUE)
+  payments  InvoicePayment[]
+  billFiles VendorBillFile[]
+}
+
+/// One payment towards a vendor bill; a bill can be paid in several parts.
+model InvoicePayment {
+  id        String   @id @default(cuid())
+  invoiceId String
+  invoice   Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  date      DateTime @db.Date
+  amount    Int
+  mode      String   @default("CASH")
+  note      String   @default("")
+  createdAt DateTime @default(now())
+
+  @@index([invoiceId])
+}
+
+/// A shop or supplier the school buys from (rice, vegetables, …), offered as a quick pick on new bills.
+model Vendor {
+  id        String           @id @default(cuid())
+  vendorNo  String           @unique // VEN/<YY>/<00001>, given by the server
+  name      String
+  phone     String           @default("")
+  address   String           @default("")
+  photoKey  String?
+  createdAt DateTime         @default(now())
+  billFiles VendorBillFile[]
+}
+
+/// A photo / PDF of a paper bill uploaded on a vendor's profile.
+model VendorBillFile {
+  id          String   @id @default(cuid())
+  vendorId    String
+  vendor      Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  name        String
+  fileKey     String
+  contentType String   @default("")
+  date        DateTime @db.Date
+  createdAt   DateTime @default(now())
+  invoiceId   String?
+  invoice     Invoice? @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@index([vendorId])
+  @@index([invoiceId])
+}
+
+model InventoryItem {
+  id           String              @id @default(cuid())
+  name         String
+  category     String
+  quantity     Int
+  unit         String
+  reorderLevel Int
+  movements    InventoryMovement[]
+}
+
+/// Stock in (IN: received / bought) or stock out (OUT: used / issued) for an inventory item. `balance` = stock after it.
+model InventoryMovement {
+  id        String        @id @default(cuid())
+  itemId    String
+  item      InventoryItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  type      String // IN | OUT
+  quantity  Int
+  date      DateTime      @db.Date
+  note      String        @default("")
+  balance   Int
+  createdAt DateTime      @default(now())
+
+  @@index([itemId])
+}
+
+// ─────────────────────────── Settings ───────────────────────────
+
+model FormatTemplate {
+  id          String     @id @default(cuid())
+  kind        FormatKind
+  name        String
+  description String
+}
+
+model SchoolSettings {
+  id                        String  @id @default("singleton")
+  schoolName                String  @default("Saptagram Kishalaya Mission")
+  establishedYear           String  @default("1995")
+  phone                     String  @default("")
+  email                     String  @default("")
+  academicYear              String  @default("2026-27")
+  currency                  String  @default("INR")
+  address                   String  @default("")
+  registrationNo            String  @default("")
+  udiseCode                 String  @default("") // U-DISE code of the school
+  lateAfter                 String  @default("09:00") // an RFID tap after this time (HH:MM) is marked Late
+  selectedMarkSheetFormatId String?
+  selectedAdmitCardFormatId String?
+}
+
+// ─────────────────────────── Support ───────────────────────────
+
+// Admission number sequence per (year, class); never decremented so deleted students' numbers are not reused.
+model AdmissionCounter {
+  year    Int
+  classId String
+  last    Int
+
+  @@id([year, classId])
+}
+
+// One row (id "main"): the attendance machine's health and the automatic-absent setting.
+model DeviceState {
+  id               String    @id @default("main")
+  lastSeen         DateTime? // last ping from the machine
+  rssi             Int? // Wi-Fi signal at the machine (dBm; closer to 0 is stronger)
+  queued           Int       @default(0) // taps waiting on the machine to be sent
+  autoAbsentAt     String? // "HH:MM": after this time, students with no mark become Absent. null = off
+  lastAutoAbsentOn String? // "YYYY-MM-DD" of the last automatic run
+}
+
+// Receipt number sequence per year; never decremented.
+model ReceiptCounter {
+  year Int @id
+  last Int
+}
+
+// One installment paid against a FeeRecord. A bill can be collected more than once (partial payments)
+// until its due reaches zero; each gets its own receipt number so it can be printed on its own.
+model FeePayment {
+  id          String    @id @default(cuid())
+  feeRecordId String
+  feeRecord   FeeRecord @relation(fields: [feeRecordId], references: [id], onDelete: Cascade)
+  amount      Int
+  paidOn      DateTime  @default(now())
+  paymentMode String
+  receiptNo   String    @unique
+}
+
+// Permanent history of every discount given/changed/removed on a bill. No foreign keys on purpose:
+// the log (with a snapshot of the student) must survive even if the bill or student is later deleted.
+// Permanent history of corrections to a bill (payment edited / deleted, fee amounts changed). Like FeeDiscountLog
+// it has no foreign keys, so it survives the bill or student being deleted.
+model FeeChangeLog {
+  id          String   @id @default(cuid())
+  feeRecordId String
+  studentId   String
+  studentName String
+  admissionNo String
+  action      String // PAYMENT_EDITED | PAYMENT_DELETED | ITEMS_EDITED
+  detail      String // e.g. "RCPT202600004: amount ₹1,000 → ₹1,500"
+  reason      String
+  by          String
+  at          DateTime @default(now())
+
+  @@index([feeRecordId])
+  @@index([at])
+}
+
+model FeeDiscountLog {
+  id             String   @id @default(cuid())
+  feeRecordId    String
+  studentId      String
+  studentName    String
+  admissionNo    String
+  action         String // APPLIED | CHANGED | REMOVED
+  scope          String // WHOLE | ITEMS
+  detail         String // e.g. "Admission 20%, Tuition ₹500" or "10% on whole bill"
+  grossAmount    Int
+  discountAmount Int
+  netAmount      Int
+  reason         String
+  by             String
+  at             DateTime @default(now())
+
+  @@index([at])
+  @@index([studentId])
+}
+
+model SalaryPayment {
+  id      String   @id @default(cuid())
+  staffId String
+  staff   Staff    @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  month   String // "2026-11" — the salary month this pays for
+  amount  Int // rupees
+  paidOn  DateTime @default(now()) @db.Date
+  mode    String   @default("Cash")
+  note    String?
+}
+
+// Manual add-ons / deductions on top of the base salary (bonus, allowance, PF, tax, advance recovery...).
+model SalaryLine {
+  id      String  @id @default(cuid())
+  staffId String
+  staff   Staff   @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  kind    String // "EARNING" | "DEDUCTION"
+  label   String
+  amount  Int // rupees
+  month   String? // "2026-11" = that month only; null = every month
+}

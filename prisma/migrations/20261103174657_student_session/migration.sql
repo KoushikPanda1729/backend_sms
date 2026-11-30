@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "Student" ADD COLUMN "session" TEXT NOT NULL DEFAULT '2026';
