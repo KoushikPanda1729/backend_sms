@@ -99,6 +99,6 @@ export async function insights(days: number) {
       const d = daily.find((x) => x.day === label);
       return { label, value: (d?.reads ?? 0) + (d?.writes ?? 0), writes: d?.writes ?? 0 };
     }),
-    records: RECORDS.map(([, label], i) => ({ label, total: sum([...records.values()], (c) => c[i]), schools: [...records.values()].filter((c) => c[i] > 0).length })),
+    records: RECORDS.map(([, label, module], i) => ({ label, module: CATALOG.find((m) => m.key === module)?.label ?? module, total: sum([...records.values()], (c) => c[i]), schools: [...records.values()].filter((c) => c[i] > 0).length })),
   };
 }

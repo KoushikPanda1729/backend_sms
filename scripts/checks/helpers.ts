@@ -27,6 +27,8 @@ let firstOwnEntry: bigint | null = null;
 /** Takes this run's entries about its throwaway schools and logins (all named "chk…" / "check-…") back out of the platform log. */
 async function dropCheckEntries() {
   if (firstOwnEntry === null) return;
+  // The sign-ins this run made (the platform admin's included) would otherwise stay listed as signed-in devices.
+  await platformDb().$executeRawUnsafe(`delete from public."Session" where "userAgent" = 'node' and ip like '%127.0.0.1'`);
   await platformDb().$executeRawUnsafe(
     `delete from public."AuditLog" where id > $1::bigint and ("schoolId" like 'sch\\_chk%' or actor like 'chk%' or detail::text ~ '"(chk|check-)')`,
     firstOwnEntry.toString(),
