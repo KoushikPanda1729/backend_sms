@@ -6,7 +6,7 @@ import { connectWhatsApp, logoutWhatsApp, reconnectWhatsApp, whatsappState } fro
 import { withComputed } from "./fees";
 import { enqueue, report, room, toWhatsAppNumber } from "../lib/whatsapp-send";
 
-// Admins with full access, or a login that was given the WhatsApp Management page.
+// Admins with full access, or a login that was given the WhatsApp page.
 export const whatsappRouter = Router();
 
 // Fee reminder for one student, sent from the student's Fees tab: any admin, no need for the WhatsApp page.
@@ -22,7 +22,7 @@ const FEE_REMINDER = [
 ].join("\n");
 
 whatsappRouter.post("/fee-reminder/:studentId", requireRole("ADMIN"), async (req, res) => {
-  if (whatsappState().status !== "connected") return res.status(400).json({ error: "WhatsApp is not connected. Ask an admin to connect it in WhatsApp Management." });
+  if (whatsappState().status !== "connected") return res.status(400).json({ error: "WhatsApp is not connected. Ask an admin to connect it on the WhatsApp page." });
   const [p] = await studentRecipients(req.params.studentId);
   if (!p) return res.status(404).json({ error: "Student not found" });
   if (!p.phone) return res.status(400).json({ error: "This student has no valid guardian WhatsApp number" });
@@ -55,7 +55,7 @@ whatsappRouter.post("/preview-student", requireRole("ADMIN"), async (req, res) =
 whatsappRouter.post("/send-student", requireRole("ADMIN"), async (req, res) => {
   const r = oneBody.safeParse(req.body);
   if (!r.success) return res.status(400).json({ error: r.error.issues[0].message });
-  if (whatsappState().status !== "connected") return res.status(400).json({ error: "WhatsApp is not connected. Ask an admin to connect it in WhatsApp Management." });
+  if (whatsappState().status !== "connected") return res.status(400).json({ error: "WhatsApp is not connected. Ask an admin to connect it on the WhatsApp page." });
   const { studentId, message, fileName, fileBase64 } = r.data;
 
   let file: { data: Buffer; name: string; mime: string } | undefined;
@@ -75,7 +75,7 @@ whatsappRouter.post("/send-student", requireRole("ADMIN"), async (req, res) => {
   res.json({ queued: 1, phone: p.phone });
 });
 
-whatsappRouter.use(requireSection("WhatsApp Management"));
+whatsappRouter.use(requireSection("WhatsApp", "WhatsApp Management"));
 
 // { status: "disconnected" | "connecting" | "qr" | "connected", qr: data-URL image or null, phone, name, error }
 whatsappRouter.get("/status", (_req, res) => res.json(whatsappState()));

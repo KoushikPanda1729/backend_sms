@@ -1,35 +1,45 @@
 import { Router } from "express";
-import { randomUUID, timingSafeEqual } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
+import { requireSchool, runAsSchool, schoolRef } from "../lib/tenant";
+import { forEachSchool, getSchool, listActiveSchools } from "../lib/schools";
 import { cardCandidates, istNow, listUnknown, processScan, rememberUnknown, resolveTapTime, sortTaps, type ScanResult } from "../lib/rfid";
 
-// The attendance machine calls this without a login: it proves itself with the secret DEVICE_KEY (header X-Device-Key).
+// The attendance machine calls this without a login: it proves itself with a secret key (header X-Device-Key), and the
+// key also says which school it belongs to. Only a hash of each school's key is stored (School.deviceKeyHash, set when the
+// school is created or its key is changed). For a server that already had one machine, DEVICE_KEY / DEVICE_KEY_NEW in .env
+// (several keys may be separated by commas) still work and belong to the school named in DEFAULT_DEVICE_SCHOOL (default "skm").
 export const deviceRouter = Router();
 
-// Accepts DEVICE_KEY and DEVICE_KEY_NEW (each may hold several keys separated by commas). Having two lets the
-// key be replaced with no gap: add the new one, update the machine, then remove the old one.
-const deviceKeys = () =>
+const sha = (k: string) => createHash("sha256").update(k).digest("hex");
+const legacyKeys = () =>
   [process.env.DEVICE_KEY, process.env.DEVICE_KEY_NEW]
     .flatMap((k) => (k ?? "").split(","))
     .map((k) => k.trim())
     .filter(Boolean);
+const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-deviceRouter.use((req, res, next) => {
-  const keys = deviceKeys();
-  if (keys.length === 0) return void res.status(503).json({ error: "Card scanning is not set up on this server" });
-  const got = Buffer.from(String(req.header("x-device-key") ?? ""));
-  const ok = keys.some((k) => {
-    const want = Buffer.from(k);
-    return got.length === want.length && timingSafeEqual(got, want);
-  });
-  if (!ok) return void res.status(401).json({ error: "Wrong device key" });
-  next();
+deviceRouter.use(async (req, res, next) => {
+  const key = String(req.header("x-device-key") ?? "").trim();
+  if (!key) return void res.status(401).json({ error: "Wrong device key" });
+  const hash = sha(key);
+  let code: string | null = null;
+  const schools = await listActiveSchools();
+  for (const sc of schools) if (sc.deviceKeyHash && same(sc.deviceKeyHash, hash)) code = sc.code;
+  if (!code && legacyKeys().some((k) => same(k, key))) code = process.env.DEFAULT_DEVICE_SCHOOL ?? "skm";
+  if (!code) {
+    if (!schools.length && !legacyKeys().length) return void res.status(503).json({ error: "Card scanning is not set up on this server" });
+    return void res.status(401).json({ error: "Wrong device key" });
+  }
+  const school = await getSchool(code);
+  if (!school || school.status !== "ACTIVE") return void res.status(403).json({ error: "This school is not active" });
+  runAsSchool(schoolRef(school.code), () => next());
 });
 
 // The machine pings every ~40 s: it proves the machine is alive, reports its Wi-Fi signal and how many taps it
 // holds, and gets the exact time back (the machine has no clock of its own).
-let lastScanAt = 0; // a tap also counts as "machine alive"
+const lastScan = new Map<string, number>(); // per school: a tap also counts as "machine alive"
 deviceRouter.post("/ping", async (req, res) => {
   const rssi = Number.isInteger(req.body?.rssi) ? Math.max(-120, Math.min(0, req.body.rssi)) : null;
   const queued = Number.isInteger(req.body?.queued) ? Math.max(0, Math.min(100000, req.body.queued)) : 0;
@@ -42,17 +52,19 @@ deviceRouter.post("/ping", async (req, res) => {
 });
 
 // Keep one database connection open: opening a new one after a quiet spell costs 2-3 seconds on the first tap.
-setInterval(() => void prisma.$queryRaw`SELECT 1`.catch(() => {}), 30_000).unref();
+setInterval(() => void forEachSchool(async () => void (await prisma.$queryRaw`SELECT 1`.catch(() => {}))), 30_000).unref();
 
 // The database is far from the server (~0.2 s per query), so a tap is kept to as few queries as possible:
 // the late cutoff is cached, the student and today's record come in ONE query, and the save is ONE query.
-let lateCache = { value: "09:00", at: 0 };
+const lateCache = new Map<string, { value: string; at: number }>(); // per school
 async function lateAfter() {
-  if (Date.now() - lateCache.at > 60_000) {
+  const code = requireSchool().code;
+  const hit = lateCache.get(code);
+  if (!hit || Date.now() - hit.at > 60_000) {
     const s = await prisma.schoolSettings.findUnique({ where: { id: "singleton" }, select: { lateAfter: true } });
-    lateCache = { value: s?.lateAfter ?? "09:00", at: Date.now() };
+    lateCache.set(code, { value: s?.lateAfter ?? "09:00", at: Date.now() });
   }
-  return lateCache.value;
+  return lateCache.get(code)!.value;
 }
 
 /** Marks (or corrects) a student's attendance for a day with a single database query. */
@@ -69,7 +81,7 @@ async function handleTap(uid: unknown, card: unknown, at: unknown): Promise<Scan
   const candidates = cardCandidates({ uid: typeof uid === "string" ? uid : undefined, card: typeof card === "string" ? card : undefined });
   if (!candidates.length) return { error: "Send uid (hex) or card (digits)" };
 
-  lastScanAt = Date.now();
+  lastScan.set(requireSchool().code, Date.now());
   const now = istNow(resolveTapTime(at));
   let today: { status: string; checkInTime: string | null; checkOutTime: string | null } | null = null; // fetched together with the student
   const out = await processScan(
@@ -133,7 +145,7 @@ export const deviceAdminRouter = Router();
 // GET /device-admin/status -> is the machine alive, how strong is its Wi-Fi, how many taps wait on it
 deviceAdminRouter.get("/status", async (_req, res) => {
   const st = await prisma.deviceState.findUnique({ where: { id: "main" } });
-  const seenMs = Math.max(st?.lastSeen?.getTime() ?? 0, lastScanAt);
+  const seenMs = Math.max(st?.lastSeen?.getTime() ?? 0, lastScan.get(requireSchool().code) ?? 0);
   res.json({
     lastSeen: seenMs ? new Date(seenMs).toISOString() : null,
     online: seenMs > 0 && Date.now() - seenMs < 3 * 60_000, // pings come every ~40 s

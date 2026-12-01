@@ -1,38 +1,46 @@
 import { NextFunction, Request, Response } from "express";
-import jwt from "jsonwebtoken";
 import { UserRole } from "@prisma/client";
 import { prisma } from "../lib/prisma";
+import { cached, sessionLive, verifyTenant } from "../lib/auth-core";
+import { runAsSchool, schoolRef } from "../lib/tenant";
+import { expandModules } from "../lib/policy";
 
-const JWT_SECRET = process.env.JWT_SECRET ?? "dev-secret";
-
-export type AuthPayload = { userId: string; role: UserRole; staffId?: string | null; studentId?: string | null };
+export type AuthPayload = { userId: string; role: UserRole; staffId?: string | null; studentId?: string | null; sid: string; impersonatedBy?: string };
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Express {
     interface Request {
       auth?: AuthPayload;
+      school?: { id: string; code: string; modules: string[] };
     }
   }
 }
 
-export function signToken(payload: AuthPayload) {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: "7d" });
-}
-
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
+/**
+ * Every request after login passes through here: a valid access token, a live session, an ACTIVE school and an ACTIVE user
+ * (read from the database, short cache, so a changed role or a turned-off login counts at once). Then the rest of the
+ * request runs inside that school's context, which is what makes the shared `prisma` point at the right school.
+ */
+export async function requireAuth(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
-  if (!header?.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Missing bearer token" });
-    return;
-  }
-  try {
-    const payload = jwt.verify(header.slice(7), JWT_SECRET) as AuthPayload;
-    req.auth = payload;
-    next();
-  } catch {
-    res.status(401).json({ error: "Invalid or expired token" });
-  }
+  if (!header?.startsWith("Bearer ")) return void res.status(401).json({ error: "Missing bearer token" });
+  const claims = verifyTenant(header.slice(7));
+  if (!claims) return void res.status(401).json({ error: "Invalid or expired token" });
+
+  const live = await sessionLive(claims.sid);
+  if (!live?.ok || live.userId !== claims.userId || !live.code || live.code !== claims.sch || !live.schoolId) return void res.status(401).json({ error: "Your session has ended. Please sign in again." });
+  if (live.status !== "ACTIVE") return void res.status(403).json({ error: "This school's account is suspended" });
+
+  const ref = schoolRef(live.code);
+  const user = await runAsSchool(ref, () =>
+    cached(`u:${live.code}:${claims.userId}`, 10_000, () => prisma.user.findUnique({ where: { id: claims.userId }, select: { status: true, role: true } })),
+  );
+  if (!user || user.status !== "ACTIVE") return void res.status(401).json({ error: "This login is turned off" });
+
+  req.auth = { userId: claims.userId, role: user.role, staffId: claims.staffId, studentId: claims.studentId, sid: claims.sid, impersonatedBy: live.impersonatedBy ?? undefined };
+  req.school = { id: live.schoolId, code: live.code, modules: expandModules(live.modules) };
+  runAsSchool(ref, () => next());
 }
 
 export function requireRole(...roles: UserRole[]) {
@@ -64,12 +72,13 @@ export async function requireFullAdmin(req: Request, res: Response, next: NextFu
 }
 
 /** Admin who may open the given sidebar section: full access, or a limited login that was given this section. */
-export function requireSection(section: string) {
+/** `legacy` = older names of the same section (a login saved with the old name keeps its access). */
+export function requireSection(section: string, ...legacy: string[]) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const deny = () => res.status(403).json({ error: "This login doesn't have access to this page" });
     if (req.auth?.role !== "ADMIN") return void deny();
     const u = await prisma.user.findUnique({ where: { id: req.auth.userId }, select: { pageAccess: true, status: true } });
-    if (!u || u.status !== "ACTIVE" || (u.pageAccess.length > 0 && !u.pageAccess.includes(section))) return void deny();
+    if (!u || u.status !== "ACTIVE" || (u.pageAccess.length > 0 && ![section, ...legacy].some((n) => u.pageAccess.includes(n)))) return void deny();
     next();
   };
 }

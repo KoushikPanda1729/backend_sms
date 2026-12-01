@@ -1,4 +1,5 @@
 import { prisma } from "./prisma";
+import { forEachSchool } from "./schools";
 import { istNow } from "./rfid";
 import { whyNotAbsent } from "./auto-absent";
 
@@ -38,4 +39,5 @@ export async function autoAbsentTick() {
   }
 }
 
-export const startAutoAbsentJob = () => void setInterval(autoAbsentTick, 60_000).unref();
+/** Once a minute, for every active school, each in its own school context. */
+export const startAutoAbsentJob = () => void setInterval(() => void forEachSchool(async () => autoAbsentTick()), 60_000).unref();

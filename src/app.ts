@@ -2,7 +2,11 @@ import express from "express";
 import cors from "cors";
 import "express-async-errors";
 import { requireAuth } from "./middleware/auth";
-import { parentGuard } from "./middleware/parent-guard";
+import { accessGate } from "./middleware/access";
+import { audit } from "./middleware/audit";
+import { allowedOrigin } from "./lib/auth-core";
+import { superRouter } from "./routes/super";
+import { rolesRouter } from "./routes/roles";
 import { crudRouter } from "./lib/crud";
 import { prisma } from "./lib/prisma";
 import { authRouter, usersRouter } from "./routes/auth";
@@ -35,7 +39,15 @@ import { whatsappRouter } from "./routes/whatsapp";
 
 export function createApp() {
   const app = express();
-  app.use(cors());
+  if (process.env.TRUST_PROXY) app.set("trust proxy", /^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY === "true" ? true : process.env.TRUST_PROXY);
+  // Browsers may call from the web app's own address(es) only (CORS_ORIGINS); requests with no Origin (the mobile app, curl) pass.
+  app.use(cors({ origin: (origin, cb) => cb(null, !origin || allowedOrigin(origin)), credentials: true }));
+  // A browser request that changes data and comes from another website is refused, even if CORS were misconfigured.
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && !["GET", "HEAD", "OPTIONS"].includes(req.method) && !allowedOrigin(origin)) return void res.status(403).json({ error: "Request from an unknown website" });
+    next();
+  });
   // WhatsApp messages with a PDF attached (receipt, marksheet…) arrive as base64 JSON: allow a bigger body on that one route
   // only, and only for a logged-in user. Registered first so the default 100 KB parser below leaves it alone.
   app.use("/whatsapp/send-student", requireAuth, express.json({ limit: "15mb" }));
@@ -45,14 +57,17 @@ export function createApp() {
 
   // Public.
   app.use("/auth", authRouter);
+  app.use("/super", superRouter); // the platform admin: its own login and token
   app.use("/device", deviceRouter); // the attendance machine; has its own key check
   app.use("/files", localFilesRouter); // photos saved on this computer when there are no AWS keys (see routes/uploads)
 
   // Everything below requires a valid token.
-  app.use(requireAuth);
-  app.use(parentGuard);
+  app.use(requireAuth); // token + live session + active school + active user; the rest of the request runs inside that school
+  app.use(accessGate); // parent allowlist, platform modules, per-role modules, then the read/write policy (default deny)
+  app.use(audit); // deletes and changes to users, permissions, settings and money go in the school's audit trail
 
   app.use("/users", usersRouter);
+  app.use("/roles", rolesRouter);
   app.use("/uploads", uploadsRouter);
   app.use("/whatsapp", whatsappRouter);
 
@@ -118,7 +133,7 @@ export function createApp() {
 
   // Catch-all error handler — keeps a bad request from crashing the process.
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    console.error(err);
+    if (err?.code !== "P2025") console.error(err); // "record not found" is an ordinary 404, not worth a stack trace
     if (err?.type === "entity.too.large" || err?.status === 413) return res.status(413).json({ error: "File is too large (the limit is 10 MB)" });
     if (err?.status === 400) return res.status(400).json({ error: err.message });
     if (err?.code === "P2025") return res.status(404).json({ error: "Record not found" });

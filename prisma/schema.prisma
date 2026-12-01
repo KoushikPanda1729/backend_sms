@@ -850,3 +850,30 @@ model SalaryLine {
   amount  Int // rupees
   month   String? // "2026-11" = that month only; null = every month
 }
+
+// ─────────────────────────── Tenancy: audit trail and per-role module switches ───────────────────────────
+
+/// Every delete and every change to users, permissions, settings and money, with who did it (and who was impersonating).
+model AuditLog {
+  id             String   @id @default(cuid())
+  at             DateTime @default(now())
+  userId         String?
+  username       String
+  role           String?
+  impersonatedBy String? // platform admin who entered this school as its admin
+  method         String
+  path           String
+  status         Int
+  detail         Json?
+
+  @@index([at])
+}
+
+/// A role's access to a module, switched by the school's admin. Can only narrow what the policy table allows, never widen it.
+model RolePermission {
+  role    UserRole
+  module  String
+  enabled Boolean  @default(true)
+
+  @@id([role, module])
+}

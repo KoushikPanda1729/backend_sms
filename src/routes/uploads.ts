@@ -5,6 +5,7 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 import path from "path";
 import { DeleteObjectsCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { requireSchool } from "../lib/tenant";
 
 // Credentials come from the EC2 instance role; locally set AWS_* env vars.
 const s3 = new S3Client({ region: process.env.AWS_REGION ?? "ap-southeast-2" });
@@ -36,17 +37,25 @@ function storageMode(): Promise<"s3" | "local"> {
   return modePromise;
 }
 
+// Each school's files are kept apart: under "<code>/" in the bucket and in local-uploads. The stored key stays "students/<file>"
+// (the database never holds the school part). The school named in LEGACY_FILES_TENANT (default "skm") keeps the old layout with
+// no prefix, so files saved before schools existed are still found.
+const prefix = () => {
+  const code = requireSchool().code;
+  return code === (process.env.LEGACY_FILES_TENANT ?? "skm") ? "" : `${code}/`;
+};
+
 /** Only "students/<file>" keys are ever stored; the file name part must be plain so it can't point outside the folder. */
 const localPath = (key: string) => {
   const name = key.slice("students/".length);
   if (!key.startsWith("students/") || !/^[\w.-]+$/.test(name)) throw new Error("Invalid key");
-  return path.join(LOCAL_DIR, "students", name);
+  return path.join(LOCAL_DIR, prefix(), "students", name);
 };
 
 export const signKey = async (key: string, expiresIn = 3600) =>
   (await storageMode()) === "local"
-    ? `${PUBLIC_URL}/files/${key}`
-    : getSignedUrl(s3, new GetObjectCommand({ Bucket, Key: key }), { expiresIn });
+    ? `${PUBLIC_URL}/files/${prefix()}${key}`
+    : getSignedUrl(s3, new GetObjectCommand({ Bucket, Key: `${prefix()}${key}` }), { expiresIn });
 
 export async function deleteKeys(keys: string[]) {
   const own = keys.filter((k) => k.startsWith("students/"));
@@ -55,7 +64,7 @@ export async function deleteKeys(keys: string[]) {
     await Promise.all(own.map((k) => unlink(localPath(k)).catch(() => undefined)));
     return;
   }
-  await s3.send(new DeleteObjectsCommand({ Bucket, Delete: { Objects: own.map((Key) => ({ Key })) } }));
+  await s3.send(new DeleteObjectsCommand({ Bucket, Delete: { Objects: own.map((k) => ({ Key: `${prefix()}${k}` })) } }));
 }
 
 /**
@@ -78,7 +87,7 @@ uploadsRouter.post("/", express.raw({ type: () => true, limit: "10mb" }), async 
 
   if ((await storageMode()) === "local") {
     try {
-      await mkdir(path.join(LOCAL_DIR, "students"), { recursive: true });
+      await mkdir(path.join(LOCAL_DIR, prefix(), "students"), { recursive: true });
       await writeFile(localPath(key), req.body);
     } catch (e) {
       console.error("Local file save failed", e);
@@ -89,7 +98,7 @@ uploadsRouter.post("/", express.raw({ type: () => true, limit: "10mb" }), async 
 
   if (!Bucket) return void res.status(500).json({ error: "S3_BUCKET not configured" });
   try {
-    await s3.send(new PutObjectCommand({ Bucket, Key: key, Body: req.body, ContentType: type }));
+    await s3.send(new PutObjectCommand({ Bucket, Key: `${prefix()}${key}`, Body: req.body, ContentType: type }));
   } catch (e: any) {
     console.error("S3 upload failed", e);
     const keys = ["InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken", "UnrecognizedClientException", "InvalidClientTokenId"];
