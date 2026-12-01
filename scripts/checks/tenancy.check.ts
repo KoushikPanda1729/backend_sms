@@ -103,7 +103,12 @@ async function main() {
     await setStatus(A, "SUSPENDED");
     const s1 = await call("GET", "/notices", { token: ta });
     check("its existing token is refused immediately (403)", s1.status === 403, s1);
-    check("it cannot log in either", (await call("POST", "/auth/login", { body: { username: "admin_chka", password: PASS } })).status === 403);
+    const shut = await call("POST", "/auth/login", { body: { username: "admin_chka", password: PASS } });
+    check("its people can sign in, told it is locked", shut.status === 200 && /suspended/.test(shut.body.locked), shut.body);
+    const refused = await Promise.all(["/notices", "/students", "/users/me", "/users", "/school-settings"].map((p) => call("GET", p, { token: shut.body.token })));
+    check("…but that login gets no data at all", refused.every((r) => r.status === 403 && r.body.code === "SCHOOL_LOCKED"), refused.map((r) => r.status));
+    check("…and cannot write", (await call("POST", "/notices", { token: shut.body.token, body: {} })).status === 403 && (await call("POST", "/auth/2fa/setup", { token: shut.body.token })).status === 403);
+    check("a wrong password is still just wrong", (await call("POST", "/auth/login", { body: { username: "admin_chka", password: "nope" } })).status === 401);
     check("B is not affected", (await call("GET", "/notices", { token: tb })).status === 200);
     await setStatus(A, "ACTIVE");
     check("activating it again restores access", (await call("GET", "/notices", { token: ta })).status === 200);

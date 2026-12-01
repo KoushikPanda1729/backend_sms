@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma";
 import { cached, sessionLive, verifyTenant } from "../lib/auth-core";
 import { runAsSchool, schoolRef } from "../lib/tenant";
 import { expandModules } from "../lib/policy";
+import { lockReason } from "../lib/schools";
 
 export type AuthPayload = { userId: string; role: UserRole; staffId?: string | null; studentId?: string | null; sid: string; impersonatedBy?: string };
 
@@ -12,7 +13,7 @@ declare global {
   namespace Express {
     interface Request {
       auth?: AuthPayload;
-      school?: { id: string; code: string; modules: string[] };
+      school?: { id: string; code: string; modules: string[]; studentLimit: number | null };
     }
   }
 }
@@ -30,7 +31,9 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
   const live = await sessionLive(claims.sid);
   if (!live?.ok || live.userId !== claims.userId || !live.code || live.code !== claims.sch || !live.schoolId) return void res.status(401).json({ error: "Your session has ended. Please sign in again." });
-  if (live.status !== "ACTIVE") return void res.status(403).json({ error: "This school's account is suspended" });
+  // The platform admin may still enter a school whose plan ran out (to help it renew), but not a suspended one.
+  const locked = lockReason(live);
+  if (locked && !(live.status === "ACTIVE" && live.impersonatedBy)) return void res.status(403).json({ error: locked, code: "SCHOOL_LOCKED" });
 
   const ref = schoolRef(live.code);
   const user = await runAsSchool(ref, () =>
@@ -39,7 +42,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   if (!user || user.status !== "ACTIVE") return void res.status(401).json({ error: "This login is turned off" });
 
   req.auth = { userId: claims.userId, role: user.role, staffId: claims.staffId, studentId: claims.studentId, sid: claims.sid, impersonatedBy: live.impersonatedBy ?? undefined };
-  req.school = { id: live.schoolId, code: live.code, modules: expandModules(live.modules) };
+  req.school = { id: live.schoolId, code: live.code, modules: expandModules(live.modules), studentLimit: live.studentLimit };
   runAsSchool(ref, () => next());
 }
 

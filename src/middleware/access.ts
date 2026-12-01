@@ -54,5 +54,11 @@ export async function accessGate(req: Request, res: Response, next: NextFunction
     if (off && (off.has(mod) || off.has(parentOf(mod) ?? ""))) return deny(res, "Your school has turned this feature off for your login");
   }
   if (role !== "PARENT" && !allowed(role, req.method, prefix)) return deny(res);
+
+  // The plan's student limit: a new admission is refused once the school already has that many active students.
+  const limit = req.school!.studentLimit;
+  if (limit && prefix === "students" && req.method === "POST" && req.path.split("/").filter(Boolean).length === 1) {
+    if ((await prisma.student.count({ where: { status: "ACTIVE" } })) >= limit) return deny(res, `Your plan allows ${limit} students. Please contact support to add more.`);
+  }
   next();
 }

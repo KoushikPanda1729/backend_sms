@@ -132,8 +132,8 @@ export async function revokeSchoolSessions(schoolId: string) {
 /** Is this session still valid, and for which school (active or not)? Cached for 5 seconds. */
 export function sessionLive(sid: string) {
   return cached(`s:${sid}`, 5000, async () => {
-    const [r] = await q<{ ok: boolean; userId: string; schoolId: string | null; code: string | null; status: string | null; modules: string[] | null; impersonatedBy: string | null }>(
-      `SELECT (s."revokedAt" IS NULL AND s."expiresAt" > now()) AS ok, s."userId", s."schoolId", sc.code, sc.status, sc.modules, s."impersonatedBy"
+    const [r] = await q<{ ok: boolean; userId: string; schoolId: string | null; code: string | null; status: string | null; modules: string[] | null; expiresOn: string | null; studentLimit: number | null; impersonatedBy: string | null }>(
+      `SELECT (s."revokedAt" IS NULL AND s."expiresAt" > now()) AS ok, s."userId", s."schoolId", sc.code, sc.status, sc.modules, sc."expiresOn", sc."studentLimit", s."impersonatedBy"
        FROM public."Session" s LEFT JOIN public."School" sc ON sc.id = s."schoolId" WHERE s.id = $1`,
       sid,
     );

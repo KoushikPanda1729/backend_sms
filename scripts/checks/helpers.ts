@@ -1,7 +1,7 @@
 import "dotenv/config";
 import type { AddressInfo } from "net";
 import { createApp } from "../../src/app";
-import { ensureRegistry } from "../../src/lib/registry";
+import { ensureRegistry, platformDb } from "../../src/lib/registry";
 import { ensureSuperAdmin } from "../../src/routes/super";
 import { clearLimits } from "../../src/lib/auth-core";
 
@@ -23,12 +23,27 @@ export const summary = (name: string) => {
   return failed === 0;
 };
 
+let firstOwnEntry: bigint | null = null;
+/** Takes this run's entries about its throwaway schools and logins (all named "chk…" / "check-…") back out of the platform log. */
+async function dropCheckEntries() {
+  if (firstOwnEntry === null) return;
+  await platformDb().$executeRawUnsafe(
+    `delete from public."AuditLog" where id > $1::bigint and ("schoolId" like 'sch\\_chk%' or actor like 'chk%' or detail::text ~ '"(chk|check-)')`,
+    firstOwnEntry.toString(),
+  );
+}
+
 export async function startServer() {
   await ensureRegistry();
+  const [{ n }] = await platformDb().$queryRawUnsafe<{ n: string }[]>(`select coalesce(max(id), 0)::text n from public."AuditLog"`);
+  firstOwnEntry = BigInt(n);
   await ensureSuperAdmin();
   const server = createApp().listen(0);
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { base, stop: () => new Promise<void>((r) => server.close(() => r())) };
+  return { base, stop: async () => {
+    await dropCheckEntries();
+    await new Promise<void>((r) => server.close(() => r()));
+  } };
 }
 
 export type Res = { status: number; body: any; cookies: string[] };

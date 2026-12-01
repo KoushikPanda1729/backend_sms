@@ -6,10 +6,11 @@ import { platformDb } from "../lib/registry";
 import { requireAuth, requireFullAdmin } from "../middleware/auth";
 import { deleteKeys, signKey } from "./uploads";
 import { runAsSchool, schoolRef } from "../lib/tenant";
-import { getSchool, getSchoolById } from "../lib/schools";
+import { getSchool, getSchoolById, lockReason } from "../lib/schools";
+import { activeAnnouncements } from "../lib/platform";
 import { superLogin } from "./super";
 import { claimUsername, releaseUsername, renameUsername } from "../lib/directory";
-import { ROLES, disabledPages, type Role } from "../lib/policy";
+import { ROLES, disabledPages, expandModules, type Role } from "../lib/policy";
 import { roleOff } from "../middleware/access";
 import {
   ACCESS_SECONDS, PASSWORD_RULE, clearRefreshCookie, clientIp, createSession, dropAuthCache, enableTotp, isMobile, limited, newTotpSecret, otpauthUrl, readCookie, removeTotp,
@@ -26,7 +27,8 @@ const REFRESH_COOKIE = "refresh";
 type LoginUser = { id: string; username: string; role: string; staffId: string | null; studentId: string | null; staff: unknown; student: unknown };
 
 /** Starts a session for a user: access token in the body, refresh token in an httpOnly cookie (or in the body for the mobile app). */
-async function issue(req: Request, res: Response, school: { id: string; code: string; name: string }, user: LoginUser, impersonatedBy?: string) {
+/** `noRefresh`: for a platform admin's school tab, which gets no refresh token at all (and must not replace the school cookie). */
+async function issue(req: Request, res: Response, school: { id: string; code: string; name: string }, user: LoginUser, impersonatedBy?: string, noRefresh = false) {
   const s = await createSession({ kind: "TENANT", schoolId: school.id, userId: user.id, ip: clientIp(req), userAgent: req.headers["user-agent"], impersonatedBy });
   const token = signTenant({ userId: user.id, role: user.role, staffId: user.staffId, studentId: user.studentId, sid: s.sid, sch: school.code, imp: impersonatedBy });
   const body: Record<string, unknown> = {
@@ -35,13 +37,14 @@ async function issue(req: Request, res: Response, school: { id: string; code: st
     user: { id: user.id, username: user.username, role: user.role, staff: user.staff, student: user.student },
     school: { code: school.code, name: school.name },
   };
+  if (noRefresh) return body;
   if (isMobile(req)) body.refreshToken = s.refresh;
   else setRefreshCookie(res, REFRESH_COOKIE, "/auth", s.refresh);
   return body;
 }
 export { issue as issueTenantSession };
 
-type DirRow = { schoolId: string; userId: string; code: string; name: string; status: string };
+type DirRow = { schoolId: string; userId: string; code: string; name: string; status: string; expiresOn: string | null };
 
 authRouter.post("/login", async (req, res) => {
   const { username, password, totp } = (req.body ?? {}) as { username?: string; password?: string; totp?: string };
@@ -52,7 +55,7 @@ authRouter.post("/login", async (req, res) => {
     return void res.status(429).json({ error: "Too many attempts. Please wait a few minutes and try again." });
 
   const [dir] = await platformDb().$queryRawUnsafe<DirRow[]>(
-    `SELECT d."schoolId", d."userId", sc.code, sc.name, sc.status FROM public."UserDirectory" d JOIN public."School" sc ON sc.id = d."schoolId" WHERE lower(d.username) = $1`,
+    `SELECT d."schoolId", d."userId", sc.code, sc.name, sc.status, sc."expiresOn" FROM public."UserDirectory" d JOIN public."School" sc ON sc.id = d."schoolId" WHERE lower(d.username) = $1`,
     name,
   );
   if (!dir) {
@@ -67,7 +70,6 @@ authRouter.post("/login", async (req, res) => {
     return void res.status(401).json({ error: BAD });
   }
   if (!(await bcrypt.compare(password, user.passwordHash))) return void res.status(401).json({ error: BAD });
-  if (dir.status !== "ACTIVE") return void res.status(403).json({ error: "This school's account is suspended. Please contact support." });
   if (user.status === "INACTIVE") return void res.status(403).json({ error: "This login is turned off. Ask the admin to turn it on." });
 
   const t = await totpOf(dir.schoolId, user.id);
@@ -77,7 +79,18 @@ authRouter.post("/login", async (req, res) => {
   }
 
   await runAsSchool(schoolRef(dir.code), () => prisma.user.update({ where: { id: user.id }, data: { lastLogin: new Date() } }));
-  res.json(await issue(req, res, { id: dir.schoolId, code: dir.code, name: dir.name }, user));
+  const body = await issue(req, res, { id: dir.schoolId, code: dir.code, name: dir.name }, user);
+  // A suspended or expired school's people can sign in, but only to a locked app (requireAuth serves them nothing).
+  const locked = lockReason(dir);
+  if (locked) {
+    const sc = await getSchoolById(dir.schoolId);
+    Object.assign(body, {
+      locked,
+      school: { code: dir.code, name: dir.name, address: sc?.address ?? null, logo: sc?.logo ?? null },
+      menu: { disabledPages: disabledPages(expandModules(sc?.modules)), pageAccess: user.pageAccess }, // to draw the usual menu, locked
+    });
+  }
+  res.json(body);
 });
 
 // Gives a new access token and a new refresh token. The refresh token comes from the cookie (browser) or the body (mobile).
@@ -90,7 +103,7 @@ authRouter.post("/refresh", async (req, res) => {
     return void res.status(401).json({ error: r === "reuse" ? "This session was used twice and has been closed. Please sign in again." : "Please sign in again." });
   }
   const school = await getSchoolById(r.session.schoolId);
-  if (!school || school.status !== "ACTIVE") return void res.status(401).json({ error: "Please sign in again." });
+  if (!school) return void res.status(401).json({ error: "Please sign in again." }); // a locked school keeps its sign-in: data is refused elsewhere
   const user = await runAsSchool(schoolRef(school.code), () => prisma.user.findUnique({ where: { id: r.session.userId }, include: { staff: true, student: true } }));
   if (!user || user.status !== "ACTIVE") {
     await revokeSession(r.session.id);
@@ -165,6 +178,15 @@ authRouter.post("/register", async (req, res) => {
   res.status(201).json(await issue(req, res, school, out.user));
 });
 
+// What the login page shows for a school (name, address, pictures). Public: nothing here is private.
+authRouter.get("/branding", async (req, res) => {
+  const code = String(req.query.school ?? "");
+  if (limited(`branding:ip:${clientIp(req)}`, 120, 10 * 60_000)) return void res.status(429).json({ error: "Too many requests" });
+  const s = /^[a-z][a-z0-9]{1,19}$/.test(code) ? await getSchool(code) : null;
+  if (!s) return void res.status(404).json({ error: "School not found" });
+  res.json({ code: s.code, name: s.name, address: s.address, logo: s.logo, loginImage: s.loginImage });
+});
+
 /* ───────────── Two-step login for the signed-in user ───────────── */
 
 authRouter.post("/2fa/setup", requireAuth, async (req, res) => {
@@ -195,7 +217,12 @@ export const usersRouter = Router();
 async function meView(id: string, req: Request) {
   const u = await prisma.user.findUnique({ where: { id }, include: { staff: true } });
   if (!u) return null;
+  const school = await getSchoolById(req.school!.id);
+  const profile = await prisma.schoolSettings.findFirst({ select: { schoolName: true, address: true, phone: true, email: true, registrationNo: true, establishedYear: true } });
+  const [udise] = await prisma.$queryRaw<{ udiseCode: string | null }[]>`SELECT "udiseCode" FROM "SchoolSettings" WHERE "id" = 'singleton'`;
   return {
+    school: school && { code: school.code, name: school.name, address: school.address, logo: school.logo, expiresOn: school.expiresOn, profile: profile && { ...profile, udiseCode: udise?.udiseCode ?? "" } },
+    announcements: await activeAnnouncements(req.school!.id, u.role),
     username: u.username,
     role: u.role,
     lastLogin: u.lastLogin,

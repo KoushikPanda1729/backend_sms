@@ -10,4 +10,5 @@ echo "== frontend type check"
 ( cd ../frontend && npx tsc --noEmit 2>&1 | grep "error TS" | head -20 ) && true
 echo "== tenancy checks";  npx tsx scripts/checks/tenancy.check.ts  2>&1 | grep -E "^  (ok|FAIL)|passed|^[A-Z]" || fail=1
 echo "== security checks"; npx tsx scripts/checks/security.check.ts 2>&1 | grep -E "^  (ok|FAIL)|passed|^[A-Z]" || fail=1
+echo "== super admin checks"; npx tsx scripts/checks/super.check.ts 2>&1 | grep -E "^  (ok|FAIL)|passed|^[A-Z]" || fail=1
 exit $fail

@@ -4,8 +4,10 @@ import "express-async-errors";
 import { requireAuth } from "./middleware/auth";
 import { accessGate } from "./middleware/access";
 import { audit } from "./middleware/audit";
+import { trackUsage } from "./lib/usage";
 import { allowedOrigin } from "./lib/auth-core";
 import { superRouter } from "./routes/super";
+import { supportRouter } from "./routes/support";
 import { rolesRouter } from "./routes/roles";
 import { crudRouter } from "./lib/crud";
 import { prisma } from "./lib/prisma";
@@ -51,12 +53,15 @@ export function createApp() {
   // WhatsApp messages with a PDF attached (receipt, marksheet…) arrive as base64 JSON: allow a bigger body on that one route
   // only, and only for a logged-in user. Registered first so the default 100 KB parser below leaves it alone.
   app.use("/whatsapp/send-student", requireAuth, express.json({ limit: "15mb" }));
+  // A school's logo and login picture arrive as data inside JSON: a bigger body on that one path.
+  app.use(/^\/super\/schools\/[^/]+\/branding\/?$/i, express.json({ limit: "2mb" }));
   app.use(express.json());
 
   app.get("/health", (_req, res) => res.json({ ok: true }));
 
   // Public.
   app.use("/auth", authRouter);
+  app.use("/support", supportRouter); // contact support: open to a locked school's signed-in people
   app.use("/super", superRouter); // the platform admin: its own login and token
   app.use("/device", deviceRouter); // the attendance machine; has its own key check
   app.use("/files", localFilesRouter); // photos saved on this computer when there are no AWS keys (see routes/uploads)
@@ -64,6 +69,7 @@ export function createApp() {
   // Everything below requires a valid token.
   app.use(requireAuth); // token + live session + active school + active user; the rest of the request runs inside that school
   app.use(accessGate); // parent allowlist, platform modules, per-role modules, then the read/write policy (default deny)
+  app.use(trackUsage); // counts per school and module, for the platform admin's Insights page
   app.use(audit); // deletes and changes to users, permissions, settings and money go in the school's audit trail
 
   app.use("/users", usersRouter);

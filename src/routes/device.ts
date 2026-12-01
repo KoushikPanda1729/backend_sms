@@ -3,7 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { requireSchool, runAsSchool, schoolRef } from "../lib/tenant";
-import { forEachSchool, getSchool, listActiveSchools } from "../lib/schools";
+import { expired, forEachSchool, getSchool, listActiveSchools } from "../lib/schools";
 import { cardCandidates, istNow, listUnknown, processScan, rememberUnknown, resolveTapTime, sortTaps, type ScanResult } from "../lib/rfid";
 
 // The attendance machine calls this without a login: it proves itself with a secret key (header X-Device-Key), and the
@@ -33,7 +33,7 @@ deviceRouter.use(async (req, res, next) => {
     return void res.status(401).json({ error: "Wrong device key" });
   }
   const school = await getSchool(code);
-  if (!school || school.status !== "ACTIVE") return void res.status(403).json({ error: "This school is not active" });
+  if (!school || school.status !== "ACTIVE" || expired(school)) return void res.status(403).json({ error: "This school is not active" });
   runAsSchool(schoolRef(school.code), () => next());
 });
 
