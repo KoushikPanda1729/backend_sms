@@ -13,4 +13,4 @@ local-uploads/
 whatsapp-auth/
 
 # WhatsApp send log (phone numbers)
-whatsapp-log.json
+whatsapp-log*.json
