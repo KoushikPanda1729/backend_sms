@@ -12,6 +12,7 @@ const deny = (res: Response, msg = "Not allowed for this login") => void res.sta
 /** Parent logins: an explicit allowlist, checked before anything else, on the lower-cased path. */
 function parentOk(req: Request): boolean {
   const sid = req.auth!.studentId;
+  if (sid && req.method === "POST" && decodeURIComponentSafe(req.path).toLowerCase().replace(/\/+$/, "") === "/users/me/password") return true; // their own password
   if (!sid || req.method !== "GET") return false;
   const parts = decodeURIComponentSafe(req.path).toLowerCase().split("/").filter(Boolean);
   const [head, ...rest] = parts;
@@ -43,6 +44,13 @@ export const roleOff = (code: string) =>
 
 export async function accessGate(req: Request, res: Response, next: NextFunction) {
   const role = req.auth!.role as Role;
+  // A login whose password the school chose may do one thing only: choose its own.
+  if (req.auth!.mustChangePassword) {
+    const path = decodeURIComponentSafe(req.path).toLowerCase().replace(/\/+$/, "");
+    const ok = (req.method === "GET" && path === "/users/me") || (req.method === "POST" && path === "/users/me/password");
+    if (!ok) return void res.status(403).json({ error: "Please choose your own password first.", code: "PASSWORD_CHANGE_REQUIRED" });
+    return next();
+  }
   const prefix = normPrefix(req.path);
 
   if (role === "PARENT" && !parentOk(req)) return deny(res, "Not allowed for a parent login");

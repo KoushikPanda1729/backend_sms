@@ -6,7 +6,7 @@ import { runAsSchool, schoolRef } from "../lib/tenant";
 import { expandModules } from "../lib/policy";
 import { lockReason } from "../lib/schools";
 
-export type AuthPayload = { userId: string; role: UserRole; staffId?: string | null; studentId?: string | null; sid: string; impersonatedBy?: string };
+export type AuthPayload = { userId: string; role: UserRole; staffId?: string | null; studentId?: string | null; sid: string; impersonatedBy?: string; mustChangePassword?: boolean };
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -37,11 +37,11 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
   const ref = schoolRef(live.code);
   const user = await runAsSchool(ref, () =>
-    cached(`u:${live.code}:${claims.userId}`, 10_000, () => prisma.user.findUnique({ where: { id: claims.userId }, select: { status: true, role: true } })),
+    cached(`u:${live.code}:${claims.userId}`, 10_000, () => prisma.user.findUnique({ where: { id: claims.userId }, select: { status: true, role: true, mustChangePassword: true } })),
   );
   if (!user || user.status !== "ACTIVE") return void res.status(401).json({ error: "This login is turned off" });
 
-  req.auth = { userId: claims.userId, role: user.role, staffId: claims.staffId, studentId: claims.studentId, sid: claims.sid, impersonatedBy: live.impersonatedBy ?? undefined };
+  req.auth = { userId: claims.userId, role: user.role, staffId: claims.staffId, studentId: claims.studentId, sid: claims.sid, impersonatedBy: live.impersonatedBy ?? undefined, mustChangePassword: user.mustChangePassword };
   req.school = { id: live.schoolId, code: live.code, modules: expandModules(live.modules), studentLimit: live.studentLimit };
   runAsSchool(ref, () => next());
 }

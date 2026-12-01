@@ -10,6 +10,7 @@ import { getSchool, getSchoolById, lockReason } from "../lib/schools";
 import { activeAnnouncements } from "../lib/platform";
 import { superLogin } from "./super";
 import { claimUsername, releaseUsername, renameUsername } from "../lib/directory";
+import { createLogins, previewLogins } from "../lib/bulk-logins";
 import { ROLES, disabledPages, expandModules, type Role } from "../lib/policy";
 import { roleOff } from "../middleware/access";
 import {
@@ -24,7 +25,7 @@ const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", 10);
 const BAD = "Invalid credentials";
 const REFRESH_COOKIE = "refresh";
 
-type LoginUser = { id: string; username: string; role: string; staffId: string | null; studentId: string | null; staff: unknown; student: unknown };
+type LoginUser = { id: string; username: string; role: string; staffId: string | null; studentId: string | null; staff: unknown; student: unknown; mustChangePassword: boolean };
 
 /** Starts a session for a user: access token in the body, refresh token in an httpOnly cookie (or in the body for the mobile app). */
 /** `noRefresh`: for a platform admin's school tab, which gets no refresh token at all (and must not replace the school cookie). */
@@ -34,7 +35,7 @@ async function issue(req: Request, res: Response, school: { id: string; code: st
   const body: Record<string, unknown> = {
     token,
     expiresIn: ACCESS_SECONDS,
-    user: { id: user.id, username: user.username, role: user.role, staff: user.staff, student: user.student },
+    user: { id: user.id, username: user.username, role: user.role, staff: user.staff, student: user.student, mustChangePassword: user.mustChangePassword },
     school: { code: school.code, name: school.name },
   };
   if (noRefresh) return body;
@@ -110,7 +111,7 @@ authRouter.post("/refresh", async (req, res) => {
     return void res.status(401).json({ error: "Please sign in again." });
   }
   const access = signTenant({ userId: user.id, role: user.role, staffId: user.staffId, studentId: user.studentId, sid: r.session.id, sch: school.code, imp: r.session.impersonatedBy ?? undefined });
-  const body: Record<string, unknown> = { token: access, expiresIn: ACCESS_SECONDS, user: { id: user.id, username: user.username, role: user.role, staff: user.staff, student: user.student }, school: { code: school.code, name: school.name } };
+  const body: Record<string, unknown> = { token: access, expiresIn: ACCESS_SECONDS, user: { id: user.id, username: user.username, role: user.role, staff: user.staff, student: user.student, mustChangePassword: user.mustChangePassword }, school: { code: school.code, name: school.name } };
   if (r.refresh) {
     if (isMobile(req)) body.refreshToken = r.refresh;
     else setRefreshCookie(res, REFRESH_COOKIE, "/auth", r.refresh);
@@ -129,6 +130,9 @@ authRouter.post("/logout", async (req, res) => {
 // Open self-registration is only for the mobile apps (teachers and parents) and needs the school's code. Logins with wider
 // access — admin, accountant, receptionist — are given by an admin from User Management (POST /users).
 authRouter.post("/register", async (req, res) => {
+  // Closed by default: the school creates every login (User Management > Create logins) and people only choose their own password.
+  // Self-registration by admission number lets anyone who knows or guesses a number take over a parent's login.
+  if (process.env.ALLOW_SELF_REGISTER !== "true") return void res.status(403).json({ error: "Logins are created by your school. Ask the school office for your username and password." });
   const b = (req.body ?? {}) as Record<string, string | undefined>;
   // The school's code is part of registering. An older app that doesn't send it can be pointed at one school with
   // DEFAULT_REGISTER_SCHOOL in .env (opt-in, unset by default; there is no default school otherwise).
@@ -227,6 +231,7 @@ async function meView(id: string, req: Request) {
     role: u.role,
     lastLogin: u.lastLogin,
     displayName: u.displayName ?? u.staff?.name ?? u.username,
+    mustChangePassword: u.mustChangePassword,
     pageAccess: u.pageAccess, // sidebar sections this login may open; empty = every page
     avatarUrl: u.avatarKey ? await signKey(u.avatarKey) : null,
     // Sidebar pages this login must not see: sub-modules the platform switched off for the school, or the school's admin for this role.
@@ -264,10 +269,11 @@ usersRouter.post("/me/password", async (req, res) => {
   if (!currentPassword || !newPassword || !strongPassword(newPassword)) return res.status(400).json({ error: PASSWORD_RULE });
   const u = await prisma.user.findUnique({ where: { id: req.auth!.userId } });
   if (!u || !(await bcrypt.compare(currentPassword, u.passwordHash))) return res.status(400).json({ error: "Current password is wrong" });
-  await prisma.user.update({ where: { id: u.id }, data: { passwordHash: await bcrypt.hash(newPassword, 10) } });
+  if (newPassword === currentPassword) return res.status(400).json({ error: "Choose a password different from the current one" });
+  await prisma.user.update({ where: { id: u.id }, data: { passwordHash: await bcrypt.hash(newPassword, 10), mustChangePassword: false } });
   // Every other device is signed out; this one keeps working.
   await platformDb().$executeRawUnsafe(`UPDATE public."Session" SET "revokedAt" = now() WHERE "schoolId" = $1 AND "userId" = $2 AND id <> $3 AND "revokedAt" IS NULL`, req.school!.id, u.id, req.auth!.sid);
-  dropAuthCache();
+  dropAuthCache(); // the "choose your own password" lock lifts at once
   res.json({ ok: true });
 });
 
@@ -318,6 +324,7 @@ usersRouter.post("/", adminOnly, async (req, res) => {
     const row = await prisma.user.create({
       data: {
         id, username: name, passwordHash: await bcrypt.hash(password, 10), role,
+        mustChangePassword: role !== "ADMIN", // the admin chose this password: staff and parents pick their own at first sign-in
         staffId: role === "PARENT" ? null : staffId, studentId: role === "PARENT" ? studentId : null,
         displayName: displayName?.trim() || null, pageAccess: role === "ADMIN" ? pageAccess : [], status: status === "INACTIVE" ? "INACTIVE" : "ACTIVE",
       },
@@ -328,6 +335,18 @@ usersRouter.post("/", adminOnly, async (req, res) => {
     await releaseUsername(req.school!.id, id);
     throw e;
   }
+});
+
+// Logins for every parent and teacher who has none: body { audience: "PARENT" | "TEACHER", dryRun?: boolean }.
+// Parents: username = admission number, first password = guardian's phone. Teachers: username = phone, random first password
+// (returned once, here). Everyone must choose their own password at first sign-in.
+usersRouter.post("/bulk-create", adminOnly, async (req, res) => {
+  const { audience, dryRun } = (req.body ?? {}) as { audience?: string; dryRun?: boolean };
+  if (audience !== "PARENT" && audience !== "TEACHER") return res.status(400).json({ error: "audience: PARENT or TEACHER" });
+  if (dryRun) return res.json(await previewLogins(audience));
+  const r = await createLogins(audience, { id: req.school!.id, code: req.school!.code });
+  dropAuthCache();
+  res.json(r);
 });
 
 usersRouter.get("/", adminOnly, async (req, res) => {
@@ -373,6 +392,7 @@ usersRouter.put("/:id", adminOnly, async (req, res) => {
     displayName: displayName === undefined ? undefined : displayName?.trim() || null,
     pageAccess: pageAccess ? (role ?? target.role) === "ADMIN" ? pageAccess : [] : undefined,
     passwordHash: password ? await bcrypt.hash(password, 10) : undefined,
+    mustChangePassword: password && (role ?? target.role) !== "ADMIN" ? true : undefined, // a password set by the admin must be changed by the person
   };
   const row = await prisma.user.update({ where: { id: req.params.id }, data, include: userInclude });
   // A new role, password, turned-off login or new username signs that person out everywhere.

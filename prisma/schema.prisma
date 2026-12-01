@@ -210,6 +210,7 @@ model User {
   avatarKey    String?
   status       StaffStatus @default(ACTIVE)
   pageAccess   String[]    @default([]) // sidebar sections this login may open; empty = every page
+  mustChangePassword Boolean @default(false) // set when the school gave the password: the first thing the person must do is choose their own
   createdAt    DateTime    @default(now())
 }
 
